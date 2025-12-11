@@ -1,7 +1,6 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const FREE_MODELS = [
-  "gemini-3-pro-preview",
   "gemini-2.5-pro",
   "gemini-2.5-flash",
   "gemini-2.5-flash-preview-09-2025",
@@ -38,6 +37,9 @@ Your output must be in **strict JSON format** as follows:
 3. Do not add explanations outside of the JSON.
 4. The top-level key must be the exact word provided (lowercase).`;
 
+// Global API key failure tracking
+const apiKeyFailures = new Map();
+
 // Sleep utility function
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -70,60 +72,82 @@ function pickMissingWords(wordList, existing) {
 
 async function getWordDetails(word, apiKeys) {
   const keyPool = apiKeys
-    .split(",")
+    .split(/[\s,]+/)
     .map((k) => k.trim())
     .filter(Boolean);
+
   if (keyPool.length === 0) {
     console.warn("No API keys available");
     return null;
   }
 
-  const maxRetries = keyPool.length * FREE_MODELS.length * 2;
-  let keyIndex = 0;
-
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const apiKey = keyPool[keyIndex];
-    const modelName = FREE_MODELS[(attempt - 1) % FREE_MODELS.length];
-
-    try {
-      const genAI = new GoogleGenerativeAI(apiKey);
-      const model = genAI.getGenerativeModel({ model: modelName });
-
-      const prompt = `${SYSTEM_PROMPT}\n\nWord: ${word}`;
-
-      const res = await model.generateContent(prompt);
-      const txt = normalize(res.response.text());
-      const parsed = JSON.parse(txt);
-
-      // Validate response structure
-      const wordKey = Object.keys(parsed)[0];
-      if (!wordKey || !parsed[wordKey]) {
-        throw new Error("Invalid response structure");
+  // Try each model
+  for (const modelName of FREE_MODELS) {
+    // For each model, try all API keys
+    for (const apiKey of keyPool) {
+      // Skip this key if it has failed too many times
+      if (apiKeyFailures.has(apiKey) && apiKeyFailures.get(apiKey) > 5) {
+        console.warn(`Skipping exhausted API key: ${apiKey.slice(0, 8)}...`);
+        continue;
       }
 
-      return {
-        [word.toLowerCase()]: {
-          meaning: parsed[wordKey].meaning || "",
-          pronunciation: parsed[wordKey].pronunciation || "",
-          sentence: parsed[wordKey].sentence || "",
-        },
-      };
-    } catch (err) {
-      console.warn(
-        `Attempt ${attempt} failed for "${word}" with ${modelName}: ${err.message}`,
-      );
-      keyIndex = (keyIndex + 1) % keyPool.length;
-      await sleep(400);
+      try {
+        const genAI = new GoogleGenerativeAI(apiKey);
+        const model = genAI.getGenerativeModel({ model: modelName });
+
+        const prompt = `${SYSTEM_PROMPT}\n\nWord: ${word}`;
+
+        const res = await model.generateContent(prompt);
+        const txt = normalize(res.response.text());
+        const parsed = JSON.parse(txt);
+
+        // Validate response structure
+        const wordKey = Object.keys(parsed)[0];
+        if (!wordKey || !parsed[wordKey]) {
+          throw new Error("Invalid response structure");
+        }
+
+        // Success - reset failure count for this key
+        apiKeyFailures.set(apiKey, 0);
+
+        return {
+          [word.toLowerCase()]: {
+            meaning: parsed[wordKey].meaning || "",
+            pronunciation: parsed[wordKey].pronunciation || "",
+            sentence: parsed[wordKey].sentence || "",
+          },
+        };
+      } catch (err) {
+        console.warn(
+          `Failed for "${word}" with ${modelName} and key ${apiKey.slice(0, 8)}...: ${err.message}`,
+        );
+
+        // Track failure for this API key
+        const currentFailures = apiKeyFailures.get(apiKey) || 0;
+        apiKeyFailures.set(apiKey, currentFailures + 1);
+
+        await sleep(400);
+      }
+    }
+
+    // Check if all keys are exhausted before trying next model
+    const allExhausted = keyPool.every(
+      (key) => apiKeyFailures.has(key) && apiKeyFailures.get(key) > 5,
+    );
+
+    if (allExhausted) {
+      console.log("All keys exhausted, resetting failure counts...");
+      apiKeyFailures.clear();
     }
   }
 
   console.error(
-    `Failed to get details for "${word}" after ${maxRetries} attempts`,
+    `Failed to get details for "${word}" after trying all models and keys`,
   );
   return null;
 }
 
-async function processWordList(nmFile, outFile, envKey) {
+async function processWordList(nmFile, outFile) {
   console.log(`\n[${nmFile}] Starting processing...`);
 
   const wordList = await loadJson(nmFile);
@@ -145,9 +169,9 @@ async function processWordList(nmFile, outFile, envKey) {
     return;
   }
 
-  const apiKeys = process.env[envKey] || "";
+  const apiKeys = process.env.GEMINI_API_KEYS || "";
   if (!apiKeys) {
-    console.warn(`[${nmFile}] ⚠️  No API keys found for ${envKey}`);
+    console.warn(`[${nmFile}] ⚠️  No API keys found in GEMINI_API_KEYS`);
     return;
   }
 
@@ -163,7 +187,7 @@ async function processWordList(nmFile, outFile, envKey) {
     existing.sort((a, b) => Object.keys(a)[0].localeCompare(Object.keys(b)[0]));
 
     await saveJson(outFile, existing);
-    console.log(`✓ Processed: ${word}`);
+    console.log(`[${nmFile}] ✓ Processed: ${word}`);
 
     // Sleep after processing each word
     await sleep(500);
@@ -174,13 +198,13 @@ async function processWordList(nmFile, outFile, envKey) {
 
 async function main() {
   const tasks = [
-    processWordList("common-four-nm.json", "common-four.json", "GEMINI_KEYS_4"),
-    processWordList("common-five-nm.json", "common-five.json", "GEMINI_KEYS_5"),
-    processWordList("common-six-nm.json", "common-six.json", "GEMINI_KEYS_6"),
+    processWordList("common-four-nm.json", "common-four.json"),
+    processWordList("common-five-nm.json", "common-five.json"),
+    processWordList("common-six-nm.json", "common-six.json"),
   ];
 
   await Promise.all(tasks);
-  console.log("All tasks completed!");
+  console.log("\n✅ All tasks completed!");
 }
 
 main().catch((err) => {
