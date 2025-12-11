@@ -1,11 +1,11 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const FREE_MODELS = [
-  "gemini-2.5-flash",
+  "gemini-3-pro-preview",
   "gemini-2.5-pro",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-preview-09-2025",
   "gemini-2.0-flash",
-  "gemini-1.5-flash",
-  "gemini-1.5-pro",
 ];
 
 const SYSTEM_PROMPT = `You are an expert English word master. Your task is to provide detailed information about a specific English word.
@@ -16,7 +16,7 @@ For the given word, generate the following:
    - You may divide the meaning using HTML-style tags such as <b>, <i>, <u> but don't use any other except those mentioned.
    - You may include multiple senses or nuances of the word.
    - The meaning should be descriptive and helpful for learners.
-   - The meaning length must not exceed 900 characters.
+   - The meaning length must not exceed 800 characters.
 
 2. **Pronunciation** — Provide the standard IPA pronunciation.
 
@@ -37,6 +37,11 @@ Your output must be in **strict JSON format** as follows:
 2. Output strictly as JSON **without backticks, code blocks, comments, or extra formatting**.
 3. Do not add explanations outside of the JSON.
 4. The top-level key must be the exact word provided (lowercase).`;
+
+// Sleep utility function
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 async function loadJson(path) {
   try {
@@ -108,7 +113,7 @@ async function getWordDetails(word, apiKeys) {
         `Attempt ${attempt} failed for "${word}" with ${modelName}: ${err.message}`,
       );
       keyIndex = (keyIndex + 1) % keyPool.length;
-      await new Promise((r) => setTimeout(r, 400));
+      await sleep(400);
     }
   }
 
@@ -160,7 +165,8 @@ async function processWordList(nmFile, outFile, envKey) {
     await saveJson(outFile, existing);
     console.log(`✓ Processed: ${word}`);
 
-    await new Promise((r) => setTimeout(r, 300));
+    // Sleep after processing each word
+    await sleep(500);
   }
 
   console.log(`[${nmFile}] Completed processing ${missingWords.length} words`);
