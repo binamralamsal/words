@@ -1,21 +1,14 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { OpenRouter } from "@openrouter/sdk";
 
-const FREE_MODELS = [
-  "gemini-2.5-pro",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-preview-09-2025",
-  "gemini-2.0-flash",
-];
+const SYSTEM_PROMPT = `You are an expert English word master. Your task is to provide detailed information about multiple English words.
 
-const SYSTEM_PROMPT = `You are an expert English word master. Your task is to provide detailed information about a specific English word.
-
-For the given word, generate the following:
+For each given word, generate the following:
 
 1. **Meaning** — Provide a clear, thorough explanation of the word.
    - You may divide the meaning using HTML-style tags such as <b>, <i>, <u> but don't use any other except those mentioned.
    - You may include multiple senses or nuances of the word.
    - The meaning should be descriptive and helpful for learners.
-   - The meaning length must not exceed 800 characters.
+   - The meaning length must be 650 to 800 characters.
 
 2. **Pronunciation** — Provide the standard IPA pronunciation.
 
@@ -24,10 +17,15 @@ For the given word, generate the following:
 Your output must be in **strict JSON format** as follows:
 
 {
-  "word": {
+  "word1": {
     "meaning": "descriptive meaning, with optional <b> <i> <u> tags",
     "pronunciation": "IPA pronunciation",
-    "sentence": "an example sentence correctly using the provided word"
+    "sentence": "an example sentence correctly using the word"
+  },
+  "word2": {
+    "meaning": "descriptive meaning, with optional <b> <i> <u> tags",
+    "pronunciation": "IPA pronunciation",
+    "sentence": "an example sentence correctly using the word"
   }
 }
 
@@ -35,10 +33,8 @@ Your output must be in **strict JSON format** as follows:
 1. The meaning must never include unrelated commentary or instructions.
 2. Output strictly as JSON **without backticks, code blocks, comments, or extra formatting**.
 3. Do not add explanations outside of the JSON.
-4. The top-level key must be the exact word provided (lowercase).`;
-
-// Global API key failure tracking
-const apiKeyFailures = new Map();
+4. Each word key must be the exact word provided (lowercase).
+5. Meanings MUST BE 650 to 800 characters long.`;
 
 // Sleep utility function
 function sleep(ms) {
@@ -64,87 +60,68 @@ function normalize(str) {
 }
 
 function pickMissingWords(wordList, existing) {
-  const existingWords = new Set(
-    existing.map((obj) => Object.keys(obj)[0].toLowerCase()),
-  );
+  const existingWords = new Set(existing);
   return wordList.filter((w) => !existingWords.has(w.toLowerCase()));
 }
 
-async function getWordDetails(word, apiKeys) {
-  const keyPool = apiKeys
-    .split(/[\s,]+/)
-    .map((k) => k.trim())
-    .filter(Boolean);
+// Split array into chunks
+function chunkArray(array, size) {
+  const chunks = [];
+  for (let i = 0; i < array.length; i += size) {
+    chunks.push(array.slice(i, i + size));
+  }
+  return chunks;
+}
 
-  if (keyPool.length === 0) {
-    console.warn("No API keys available");
+async function getBatchWordDetails(words, apiKey) {
+  if (!apiKey) {
+    console.warn("No API key available");
     return null;
   }
 
-  // Try each model
-  for (const modelName of FREE_MODELS) {
-    // For each model, try all API keys
-    for (const apiKey of keyPool) {
-      // Skip this key if it has failed too many times
-      if (apiKeyFailures.has(apiKey) && apiKeyFailures.get(apiKey) > 5) {
-        console.warn(`Skipping exhausted API key: ${apiKey.slice(0, 8)}...`);
-        continue;
-      }
+  const openRouter = new OpenRouter({
+    apiKey: apiKey,
+    defaultHeaders: {
+      "HTTP-Referer": "http://localhost:3000",
+      "X-Title": "Word Dictionary Generator",
+    },
+  });
 
-      try {
-        const genAI = new GoogleGenerativeAI(apiKey);
-        const model = genAI.getGenerativeModel({ model: modelName });
+  const wordList = words.join(", ");
+  const prompt = `${SYSTEM_PROMPT}\n\nWords: ${wordList}`;
 
-        const prompt = `${SYSTEM_PROMPT}\n\nWord: ${word}`;
+  try {
+    const completion = await openRouter.chat.send({
+      model: "mistralai/devstral-2512:free",
+      messages: [
+        {
+          role: "user",
+          content: prompt,
+        },
+      ],
+      stream: false,
+    });
 
-        const res = await model.generateContent(prompt);
-        const txt = normalize(res.response.text());
-        const parsed = JSON.parse(txt);
+    const txt = normalize(completion.choices[0].message.content);
+    const parsed = JSON.parse(txt);
 
-        // Validate response structure
-        const wordKey = Object.keys(parsed)[0];
-        if (!wordKey || !parsed[wordKey]) {
-          throw new Error("Invalid response structure");
-        }
-
-        // Success - reset failure count for this key
-        apiKeyFailures.set(apiKey, 0);
-
-        return {
-          [word.toLowerCase()]: {
-            meaning: parsed[wordKey].meaning || "",
-            pronunciation: parsed[wordKey].pronunciation || "",
-            sentence: parsed[wordKey].sentence || "",
-          },
-        };
-      } catch (err) {
-        console.warn(
-          `Failed for "${word}" with ${modelName} and key ${apiKey.slice(0, 8)}...: ${err.message}`,
-        );
-
-        // Track failure for this API key
-        const currentFailures = apiKeyFailures.get(apiKey) || 0;
-        apiKeyFailures.set(apiKey, currentFailures + 1);
-
-        await sleep(400);
-      }
+    // Convert to array format matching existing structure
+    const result = [];
+    for (const [word, details] of Object.entries(parsed)) {
+      result.push({
+        [word.toLowerCase()]: {
+          meaning: details.meaning || "",
+          pronunciation: details.pronunciation || "",
+          sentence: details.sentence || "",
+        },
+      });
     }
 
-    // Check if all keys are exhausted before trying next model
-    const allExhausted = keyPool.every(
-      (key) => apiKeyFailures.has(key) && apiKeyFailures.get(key) > 5,
-    );
-
-    if (allExhausted) {
-      console.log("All keys exhausted, resetting failure counts...");
-      apiKeyFailures.clear();
-    }
+    return result;
+  } catch (err) {
+    console.error(`Failed for batch [${wordList}]: ${err.message}`);
+    return null;
   }
-
-  console.error(
-    `Failed to get details for "${word}" after trying all models and keys`,
-  );
-  return null;
 }
 
 async function processWordList(nmFile, outFile) {
@@ -157,11 +134,7 @@ async function processWordList(nmFile, outFile) {
   }
   console.log(`[${nmFile}] Loaded ${wordList.length} words from input file`);
 
-  let existing = await loadJson(outFile);
-  if (!Array.isArray(existing)) existing = [];
-  console.log(
-    `[${nmFile}] Found ${existing.length} existing words in output file`,
-  );
+  let existing = Object.keys(await loadJson(outFile));
 
   const missingWords = pickMissingWords(wordList, existing);
   if (missingWords.length === 0) {
@@ -169,39 +142,60 @@ async function processWordList(nmFile, outFile) {
     return;
   }
 
-  const apiKeys = process.env.GEMINI_API_KEYS || "";
-  if (!apiKeys) {
-    console.warn(`[${nmFile}] ⚠️  No API keys found in GEMINI_API_KEYS`);
+  const apiKey = process.env.OPENROUTER_API_KEY || "";
+  if (!apiKey) {
+    console.warn(`[${nmFile}] ⚠️  No API key found in OPENROUTER_API_KEY`);
     return;
   }
 
   console.log(`[${nmFile}] Processing ${missingWords.length} missing words...`);
 
-  for (const word of missingWords) {
-    const details = await getWordDetails(word, apiKeys);
-    if (!details) continue;
+  // Process words in batches of 10
+  const batches = chunkArray(missingWords, 10);
+  console.log(
+    `[${nmFile}] Split into ${batches.length} batches of up to 10 words`,
+  );
 
-    existing.push(details);
+  for (let i = 0; i < batches.length; i++) {
+    const batch = batches[i];
+    console.log(
+      `[${nmFile}] Processing batch ${i + 1}/${batches.length} (${batch.length} words)...`,
+    );
+
+    const batchResults = await getBatchWordDetails(batch, apiKey);
+
+    if (!batchResults) {
+      console.warn(
+        `[${nmFile}] ⚠️  Failed to process batch ${i + 1}, skipping...`,
+      );
+      continue;
+    }
+
+    // Append results to existing array
+    existing.push(...batchResults);
 
     // Sort alphabetically by word
     existing.sort((a, b) => Object.keys(a)[0].localeCompare(Object.keys(b)[0]));
 
+    // Save after each batch
     await saveJson(outFile, existing);
-    console.log(`[${nmFile}] ✓ Processed: ${word}`);
+    console.log(
+      `[${nmFile}] ✓ Batch ${i + 1}/${batches.length} completed and saved`,
+    );
 
-    // Sleep after processing each word
-    await sleep(500);
+    // Sleep between batches to avoid rate limiting
+    if (i < batches.length - 1) {
+      await sleep(1000);
+    }
   }
 
-  console.log(`[${nmFile}] Completed processing ${missingWords.length} words`);
+  console.log(
+    `[${nmFile}] Completed processing ${missingWords.length} words in ${batches.length} batches`,
+  );
 }
 
 async function main() {
-  const tasks = [
-    processWordList("common-four-nm.json", "common-four.json"),
-    processWordList("common-five-nm.json", "common-five.json"),
-    processWordList("common-six-nm.json", "common-six.json"),
-  ];
+  const tasks = [processWordList("common-five-nm.json", "meanings-five.json")];
 
   await Promise.all(tasks);
   console.log("\n✅ All tasks completed!");
